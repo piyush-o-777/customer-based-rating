@@ -1,0 +1,230 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sdl-postgres
+    hostname: postgres
+    restart: "no"
+    cpus: ${POSTGRES_CPU_LIMIT:-1.0}
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    memswap_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sdl_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sdl_password}
+      POSTGRES_DB: ${POSTGRES_DB:-customer_ratings}
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=${POSTGRES_MAX_CONNECTIONS:-150}"
+      - "-c"
+      - "shared_buffers=128MB"
+    volumes:
+      - sdl_pgdata:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      sdl-net:
+        aliases:
+          - postgres
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "postgres"
+      com.sdl.instance_id: "postgres"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sdl_user} -d ${POSTGRES_DB:-customer_ratings}"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    logging: *default-logging
+
+  api-1:
+    build:
+      context: ./services/rating-api
+      dockerfile: Dockerfile
+    image: sdl-rating-api:latest
+    container_name: sdl-api-1
+    hostname: api-1
+    restart: "no"
+    cpus: ${API_DEFAULT_CPU:-0.5}
+    mem_limit: ${API_DEFAULT_MEMORY:-256m}
+    memswap_limit: ${API_DEFAULT_MEMORY:-256m}
+    environment:
+      INSTANCE_ID: "api-1"
+      PORT: "8000"
+      UVICORN_WORKERS: ${API_DEFAULT_WORKERS:-1}
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-sdl_user}:${POSTGRES_PASSWORD:-sdl_password}@postgres:5432/${POSTGRES_DB:-customer_ratings}"
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-20}
+      DB_POOL_ACQUIRE_TIMEOUT_SEC: ${DB_POOL_ACQUIRE_TIMEOUT_SEC:-5.0}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-5000}
+      ROLLING_WINDOW_SEC: "30"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      sdl-net:
+        aliases:
+          - api-1
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "rating-api"
+      com.sdl.instance_id: "api-1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    logging: *default-logging
+
+  infrastructure-manager:
+    build:
+      context: ./services/infrastructure-manager
+      dockerfile: Dockerfile
+    image: sdl-infrastructure-manager:latest
+    container_name: sdl-infrastructure-manager
+    hostname: infrastructure-manager
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    environment:
+      INTERNAL_INFRA_TOKEN: ${INTERNAL_INFRA_TOKEN:-sdl-internal-infra-secret}
+      RATING_API_IMAGE: "sdl-rating-api:latest"
+      RATING_DATABASE_URL: "postgresql://${POSTGRES_USER:-sdl_user}:${POSTGRES_PASSWORD:-sdl_password}@postgres:5432/${POSTGRES_DB:-customer_ratings}"
+      MAX_API_REPLICAS: ${MAX_API_REPLICAS:-5}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      sdl-net:
+        aliases:
+          - infrastructure-manager
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "infrastructure-manager"
+      com.sdl.instance_id: "infrastructure-manager"
+    logging: *default-logging
+
+  load-generator:
+    build:
+      context: ./services/load-generator
+      dockerfile: Dockerfile
+    image: sdl-load-generator:latest
+    container_name: sdl-load-generator
+    hostname: load-generator
+    restart: unless-stopped
+    cpus: ${LOAD_GEN_CPU_LIMIT:-1.5}
+    mem_limit: ${LOAD_GEN_MEM_LIMIT:-512m}
+    environment:
+      TARGET_URL: "http://haproxy:8080/api/v1/ratings"
+      MAX_SAFE_RPS: ${MAX_SAFE_RPS:-10000}
+      MAX_SAFE_CONCURRENCY: ${MAX_SAFE_CONCURRENCY:-2000}
+      MAX_SAFE_DURATION_SEC: ${MAX_SAFE_DURATION_SEC:-3600}
+    networks:
+      sdl-net:
+        aliases:
+          - load-generator
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "load-generator"
+      com.sdl.instance_id: "load-generator"
+    logging: *default-logging
+
+  control-plane:
+    build:
+      context: ./services/control-plane
+      dockerfile: Dockerfile
+    image: sdl-control-plane:latest
+    container_name: sdl-control-plane
+    hostname: control-plane
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      INFRA_MANAGER_URL: "http://infrastructure-manager:8095"
+      INTERNAL_INFRA_TOKEN: ${INTERNAL_INFRA_TOKEN:-sdl-internal-infra-secret}
+      LOAD_GENERATOR_URL: "http://load-generator:8085"
+      HAPROXY_HOST: "haproxy"
+      HAPROXY_HTTP_PORT: "8080"
+      HAPROXY_STATS_CSV_URL: "http://haproxy:8404/stats;csv"
+      HAPROXY_RUNTIME_PORT: "9999"
+      HAPROXY_RATING_URL: "http://haproxy:8080/api/v1/ratings"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-sdl_user}:${POSTGRES_PASSWORD:-sdl_password}@postgres:5432/${POSTGRES_DB:-customer_ratings}"
+      DB_STORAGE_WARNING_MIB: ${DB_STORAGE_WARNING_MIB:-1024}
+    depends_on:
+      - infrastructure-manager
+      - load-generator
+    networks:
+      sdl-net:
+        aliases:
+          - control-plane
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "control-plane"
+      com.sdl.instance_id: "control-plane"
+    logging: *default-logging
+
+  haproxy:
+    build:
+      context: ./infrastructure/haproxy
+      dockerfile: Dockerfile
+    image: sdl-haproxy:latest
+    container_name: sdl-haproxy
+    hostname: haproxy
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      control-plane:
+        condition: service_started
+      api-1:
+        condition: service_healthy
+    networks:
+      sdl-net:
+        aliases:
+          - haproxy
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "haproxy"
+      com.sdl.instance_id: "haproxy"
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: sdl-frontend:latest
+    container_name: sdl-frontend
+    hostname: frontend
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - control-plane
+      - haproxy
+    networks:
+      sdl-net:
+        aliases:
+          - frontend
+    labels:
+      com.sdl.project: "customer-rating-lab"
+      com.sdl.role: "frontend"
+      com.sdl.instance_id: "frontend"
+    logging: *default-logging
+
+networks:
+  sdl-net:
+    name: sdl-net
+    driver: bridge
+
+volumes:
+  sdl_pgdata:
+    name: sdl_pgdata
