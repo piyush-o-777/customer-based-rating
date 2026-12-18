@@ -40,8 +40,8 @@ $deadline = (Get-Date).AddSeconds(90)
 $ready = $false
 while ((Get-Date) -lt $deadline) {
     try {
-        $health = Invoke-RestMethod -Uri "http://localhost:8090/health" -TimeoutSec 2
-        $lbReady = Invoke-RestMethod -Uri "http://localhost:8080/health/ready" -TimeoutSec 2
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8090/health" -TimeoutSec 2
+        $lbReady = Invoke-RestMethod -Uri "http://127.0.0.1:8080/health/ready" -TimeoutSec 2
         if ($health.status -eq "OK" -and $lbReady.ready -eq $true) {
             $ready = $true
             break

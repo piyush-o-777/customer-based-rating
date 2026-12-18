@@ -12,4 +12,4 @@ COPY app ./app
 
 EXPOSE 8090 5514/udp
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090", "--no-access-log"]
+CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090", "--no-access-log"]
